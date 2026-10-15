@@ -1,0 +1,13 @@
+{
+  "gmail_query": "from:remitente@ejemplo.com has:attachment filename:pdf newer_than:30d",
+  "categorias_alias": {
+    "Texto de la categoria tal como sale en el PDF": "Como la escribes en tu Excel"
+  },
+  "categorias_patrones": [
+    ["^texto inicial de una familia de categorias\\b", "Nombre en tu Excel"]
+  ],
+  "palabras_alias": {
+    "PalabraEnPlural": "PalabraEnSingular"
+  },
+  "categorias_pago_autocompletado": ["categoria cuyo pdf no trae importes"]
+}

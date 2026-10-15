@@ -1,0 +1,25 @@
+# Credenciales y acceso a Gmail - NUNCA subir
+credentials.json
+token.json
+
+# Configuracion personal (remitente, categorias...): solo se sube config.ejemplo.json
+config.json
+
+# Estado y datos personales
+gmail_procesados.json
+Designaciones/
+*.xlsx
+*.pdf
+
+# Logs
+*.log
+*.log.*
+errores_arranque.txt
+
+# Python
+_pycache_/
+__pycache__/
+*.pyc
+
+# El .bat real lleva tu ruta de OneDrive; se sube solo el de ejemplo
+ejecutar_automatico.bat
