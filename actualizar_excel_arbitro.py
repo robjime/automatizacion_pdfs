@@ -38,6 +38,7 @@ distinta o esta en otra hoja, ajusta las constantes de la seccion
 
 import argparse
 import re
+from decimal import ROUND_HALF_UP, Decimal
 import shutil
 from copy import copy
 import sys
@@ -165,6 +166,28 @@ def separar_equipos_y_categoria(texto: str):
     return equipos_txt[:sep.start()].strip(), equipos_txt[sep.end():].strip(), categoria_raw.strip()
 
 
+def _separar_campo_municipio(bloque: str):
+    """Separa 'campo de municipio'. Primero prueba cada ' de ' (sin distinguir mayusculas) y se
+    queda con el corte tras el cual hay un municipio YA conocido por config.json: asi funciona
+    'Laguna de Duero' o 'Arroyo de la Encomienda' aunque el PDF los escriba con 'de' en minuscula.
+    Si ninguno es conocido, corta por el ultimo ' de ' en minuscula (los municipios suelen venir
+    en Title Case: 'Laguna De Duero')."""
+    cfg = _CONFIG.get("desplazamiento") or {}
+    conocidos = {
+        _clave_cat(m) for m in (
+            list(cfg.get("municipios_urbanos", []))
+            + list((cfg.get("importes_municipio") or {}).keys())
+            + list((cfg.get("km_municipios") or {}).keys())
+        )
+    }
+    for m in re.finditer(r"\s+de\s+", bloque, re.IGNORECASE):
+        candidato = bloque[m.end():].strip()
+        if _clave_cat(candidato) in conocidos:
+            return bloque[:m.start()].strip(), candidato
+    partes = bloque.rsplit(" de ", 1)
+    return (partes[0].strip(), partes[1].strip()) if len(partes) == 2 else (None, None)
+
+
 def extraer_datos_pdf(pdf_path: Path) -> dict:
     with pdfplumber.open(pdf_path) as pdf:
         texto = "\n".join(page.extract_text() or "" for page in pdf.pages)
@@ -198,6 +221,14 @@ def extraer_datos_pdf(pdf_path: Path) -> dict:
     categoria = limpiar_categoria(categoria_raw)
     _avisar_si_categoria_desconocida(categoria_raw, categoria, pdf_path.name)
 
+    # --- Campo y municipio ("... en el campo <campo> de <municipio>.") ---
+    campo = municipio = bloque_campo = None
+    mc = re.search(r"tendr[aá]\s+lugar\s+en\s+el\s+campo\s+(.+?)\.\s+Personal\s+designado",
+                   texto, re.IGNORECASE)
+    if mc:
+        bloque_campo = mc.group(1).strip()
+        campo, municipio = _separar_campo_municipio(bloque_campo)
+
     # --- Pagos ---
     def _num(patron):
         mm = re.search(patron, texto)
@@ -205,17 +236,21 @@ def extraer_datos_pdf(pdf_path: Path) -> dict:
             return 0.0
         return float(mm.group(1).replace(",", "."))
 
+    derechos = dietas = desplaz = total = 0.0
     if re.search(r"Derechos arbitrales", texto):
         derechos = _num(r"Derechos arbitrales\s+([\d.,]+)")
         dietas = _num(r"Dietas\s+([\d.,]+)")
         desplaz = _num(r"Desplazamientos\s+([\d.,]+)")
         total = _num(r"Total\s+([\d.,]+)")
-        pago_partido = round(derechos + dietas, 2)
+    if derechos + dietas + desplaz + total > 0:
+        # En el Excel las dietas se apuntan junto al desplazamiento, no en el pago por partido
+        pago_partido = round(derechos, 2)
+        desplaz = round(desplaz + dietas, 2)
         if not total:
             total = round(pago_partido + desplaz, 2)
     else:
-        # Algunos PDFs (formato de la federacion nacional) no traen tabla de liquidacion:
-        # los importes se dejan vacios para rellenarlos a mano en el Excel
+        # Sin tabla de liquidacion (o con todos los importes a 0,00) no hay importes que leer:
+        # se calculan con la circular (ver tarifa_pago) o se dejan vacios para rellenarlos a mano
         pago_partido = desplaz = total = None
 
     return {
@@ -226,6 +261,9 @@ def extraer_datos_pdf(pdf_path: Path) -> dict:
         "pago_partido": pago_partido,
         "desplazamiento": desplaz,
         "total": total,
+        "campo": campo,
+        "municipio": municipio,
+        "bloque_campo": bloque_campo,
         "archivo": pdf_path.name,
     }
 
@@ -526,6 +564,46 @@ def insertar_fila(ws, idx: int):
         ws.row_dimensions[i + 1].hidden = hid
 
 
+def eliminar_fila(ws, idx: int):
+    """ws.delete_rows + desplazar hacia arriba celdas combinadas y alturas de fila."""
+    rangos = [r for r in ws.merged_cells.ranges if r.min_row > idx]
+    alturas = {i: (d.height, d.hidden) for i, d in ws.row_dimensions.items()
+               if i > idx and (d.height is not None or d.hidden)}
+    if len(alturas) > 2000:
+        raise RuntimeError("DIAGNOSTICO_FILA_ELIMINACION: demasiadas filas con formato propio por debajo; "
+                           "revisa el formato de la hoja y arregla este mes a mano.")
+    ws.delete_rows(idx)
+    for r in rangos:
+        r.shift(row_shift=-1)
+    for i in alturas:
+        ws.row_dimensions[i].height = None
+        ws.row_dimensions[i].hidden = False
+    for i, (h, hid) in alturas.items():
+        ws.row_dimensions[i - 1].height = h
+        ws.row_dimensions[i - 1].hidden = hid
+
+
+_PATRON_TOTAL_SUMA = re.compile(r"^=SUM\(\s*E\d+\s*:\s*F\d+\s*\)$", re.IGNORECASE)
+_PATRON_TOTAL_E_MAS_F = re.compile(r"^=E\d+\s*\+\s*F\d+$", re.IGNORECASE)
+
+
+def _reajustar_formulas_fila(ws, desde: int, hasta: int):
+    """Al insertar o borrar filas, openpyxl las mueve pero NO actualiza el texto de sus
+    formulas: una fila desplazada seguiria sumando la fila donde estaba antes. Aqui se
+    re-apuntan a su propia fila las formulas de 'total por fila' (=SUM(E:F) o =E+F). Otras
+    formulas se dejan como estan."""
+    e, f = get_column_letter(COL_PAGO_PARTIDO), get_column_letter(COL_DESPLAZ)
+    for r in range(desde, hasta + 1):
+        celda = ws.cell(row=r, column=COL_TOTAL)
+        v = celda.value
+        if not isinstance(v, str):
+            continue
+        if _PATRON_TOTAL_SUMA.match(v.strip()):
+            celda.value = f"=SUM({e}{r}:{f}{r})"
+        elif _PATRON_TOTAL_E_MAS_F.match(v.strip()):
+            celda.value = f"={e}{r}+{f}{r}"
+
+
 def _comprobar_formulas_debajo(ws, desde: int, hasta: int):
     """openpyxl no actualiza las formulas que quedan por debajo de una fila insertada.
     Si las hay, mejor parar que dejar el Excel con sumas mal apuntadas."""
@@ -564,6 +642,98 @@ def crear_temporada(ws, temporada: str) -> int:
                 break
     logger.warning(f"Se ha creado automaticamente la cabecera 'TEMPORADA {temporada}' en la fila {punto}.")
     return punto
+
+
+def _redondear(valor) -> float:
+    """Redondeo comercial a 2 decimales (18,295 -> 18,30), sin los errores del float."""
+    return float(Decimal(str(valor)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def tarifa_pago(temporada: str, categoria: str, tipo_arbitro: str):
+    """Pago por partido segun la circular de tarifas (config.json, clave "tarifas").
+    Arbitro principal = columna ARBITRO. Asistente = columna ASISTENTES / 2, porque la
+    circular da el total a repartir entre los dos asistentes. La columna ORG.ARB. no cuenta.
+    Devuelve (importe o None, nota)."""
+    tabla = _CONFIG.get("tarifas", {}).get(temporada)
+    if not tabla:
+        return None, f"no hay tarifas de la temporada {temporada} en config.json"
+    k = _clave_cat(categoria)
+    for nombre, t in tabla.items():
+        if _clave_cat(nombre) != k:
+            continue
+        if tipo_arbitro == "Arbitro Principal":
+            v = t.get("arbitro")
+            if v is None:
+                return None, f"la circular no fija tarifa de arbitro en {categoria}"
+            return _redondear(v), f"tarifa {temporada}: arbitro {v}"
+        if tipo_arbitro == "Arbitro Asistente":
+            v = t.get("asistentes")
+            if v is None:
+                return None, f"la circular no fija tarifa de asistentes en {categoria}"
+            return _redondear(Decimal(str(v)) / 2), f"tarifa {temporada}: asistentes {v} / 2"
+        return None, f"no hay tarifa definida para el rol {tipo_arbitro}"
+    return None, f"la categoria '{categoria}' no esta en las tarifas de {temporada}"
+
+
+def _dieta_asistente(km: float, categoria: str, cfg: dict):
+    """Resarcimiento de gastos (dieta) de un asistente a mas de 20 km, por tramos de distancia
+    (config "tramos_dieta": [[km_maximo, importe], ...]). En los campeonatos regionales de edad
+    se paga solo un porcentaje (config "categorias_dieta_reducida" y "porcentaje_dieta_reducida").
+    Devuelve (importe o None, nota)."""
+    tramos = sorted(cfg.get("tramos_dieta") or [])
+    base = next((float(imp) for tope, imp in tramos if km <= tope), None)
+    if base is None:
+        return None, f"{km:g} km no entra en los tramos de dietas de config.json"
+    reducidas = {_clave_cat(c) for c in cfg.get("categorias_dieta_reducida", [])}
+    if _clave_cat(categoria) in reducidas:
+        pct = Decimal(str(cfg.get("porcentaje_dieta_reducida", 0.35)))
+        return _redondear(Decimal(str(base)) * pct), f"dieta {base:g} € x {pct:g} (campeonato regional de edad)"
+    return _redondear(base), f"dieta {base:g} €"
+
+
+def importe_desplazamiento(tipo_arbitro: str, campo, municipio, bloque_campo=None, categoria=""):
+    """Desplazamiento segun config.json (clave "desplazamiento"). Solo se calcula lo que esta
+    claro: campos a 20 km o menos de la capital (circular 12.4: 3 EUR en el casco urbano,
+    5 EUR hasta 10 km, 15 EUR de 11 a 20 km). Mas lejos o municipio desconocido -> None,
+    para que lo pongas a mano. Devuelve (importe o None, nota)."""
+    cfg = _CONFIG.get("desplazamiento")
+    if not cfg:
+        return None, "no hay reglas de desplazamiento en config.json"
+    if not municipio:
+        return None, "no se pudo leer el municipio del campo en el PDF"
+    mun, cam = _clave_cat(municipio), _clave_cat(campo or "")
+    norm = lambda d: {_clave_cat(k): v for k, v in (cfg.get(d) or {}).items()}
+    campos, importes, kms = norm("campos_importe"), norm("importes_municipio"), norm("km_municipios")
+    urbanos = {_clave_cat(m) for m in cfg.get("municipios_urbanos", [])}
+
+    if cam and cam in campos:
+        local, donde = float(campos[cam]), f"campo {campo}"
+    elif mun in urbanos:
+        local, donde = float(cfg.get("importe_urbano", 3.0)), f"{municipio}, casco urbano"
+    elif mun in importes:
+        local, donde = float(importes[mun]), municipio
+    elif mun in kms:
+        km = float(kms[mun])
+        if km > 20:
+            if tipo_arbitro == "Arbitro Asistente":
+                # el asistente va en el coche del principal: solo cobra la dieta del tramo
+                dieta, nota = _dieta_asistente(km, categoria, cfg)
+                if dieta is not None:
+                    return dieta, f"{nota} ({municipio}, {km:g} km, asistente)"
+            return None, (f"{municipio} esta a mas de 20 km ({km:g}): calcula a mano el "
+                          f"desplazamiento y las dietas (circular, apartados 12.3 y 12.4)")
+        local, donde = (5.0 if km <= 10 else 15.0), f"{municipio}, {km:g} km"
+    else:
+        return None, (f"'{municipio}' no tiene datos de desplazamiento (el PDF dice: "
+                      f"'{bloque_campo or campo}'): anade el municipio completo en config.json "
+                      f"(km_municipios o importes_municipio)")
+
+    if tipo_arbitro == "Arbitro Principal":
+        return local, f"desplazamiento {local:.2f} € ({donde})"
+    if tipo_arbitro == "Arbitro Asistente":
+        a = float(cfg.get("asistente_local", 0.0))
+        return a, f"desplazamiento {a:.2f} € (asistente, {donde})"
+    return None, f"desplazamiento no definido para el rol {tipo_arbitro}"
 
 
 # Solo en estas categorias (cuyo PDF no trae importes) se copia el pago del ultimo partido
@@ -620,6 +790,13 @@ def insertar_registro(ws, datos: dict):
 
     if bloque_mes is not None:
         cab_mes, fila_subtotal = bloque_mes
+        _comprobar_formulas_debajo(ws, fila_subtotal, fin)  # antes de tocar nada
+        # Compacta las filas vacias del mes (p. ej. las que deja la tecla Supr al borrar un partido)
+        for r in range(fila_subtotal - 1, cab_mes, -1):
+            if not _tiene_contenido(ws, r):
+                eliminar_fila(ws, r)
+                fila_subtotal -= 1
+                fin -= 1
         # Posicion cronologica dentro del mes (si no hay ninguna posterior, justo antes del subtotal)
         fila_nueva = fila_subtotal
         for r in range(cab_mes + 1, fila_subtotal):
@@ -627,7 +804,6 @@ def insertar_registro(ws, datos: dict):
             if d and d > fecha:
                 fila_nueva = r
                 break
-        _comprobar_formulas_debajo(ws, fila_subtotal, fin)
         ref_dat = (_fila_previa(ws, fila_nueva - 1, lambda f: _es_fila_datos(ws, f))
                    or next((f for f in range(fila_nueva, fila_subtotal) if _es_fila_datos(ws, f)), None))
         insertar_fila(ws, fila_nueva)
@@ -671,19 +847,41 @@ def insertar_registro(ws, datos: dict):
         # rellenes lo que falte a mano. Solo en las categorias de la config, si ya hay un partido anterior
         # de la misma categoria y rol con pago, se copia ese pago; el desplazamiento queda vacio.
         e, f = get_column_letter(COL_PAGO_PARTIDO), get_column_letter(COL_DESPLAZ)
-        pago_previo, fila_origen = (
-            _buscar_pago_previo(ws, datos["categoria"], datos["tipo_arbitro"], fila_nueva)
-            if _admite_pago_autocompletado(datos["categoria"]) else (None, None))
-        if pago_previo is not None:
-            ws.cell(row=fila_nueva, column=COL_PAGO_PARTIDO, value=pago_previo)
-            datos["pago_partido"] = pago_previo
-            datos["origen_pago"] = fila_origen
+        notas, pendiente = [], []
+        # Pago por partido: 1) tarifa de la circular; 2) si no esta, copia del ultimo partido igual
+        pago, nota_pago = tarifa_pago(temporada, datos["categoria"], datos["tipo_arbitro"])
+        if pago is not None:
+            notas.append(f"pago {pago:.2f} € ({nota_pago})")
+        else:
+            pago, fila_origen = (
+                _buscar_pago_previo(ws, datos["categoria"], datos["tipo_arbitro"], fila_nueva)
+                if _admite_pago_autocompletado(datos["categoria"]) else (None, None))
+            if pago is not None:
+                notas.append(f"pago {pago:.2f} € copiado de la fila {fila_origen}")
+            else:
+                pendiente.append(f"pago por partido ({nota_pago})")
+        desp, nota_desp = importe_desplazamiento(datos["tipo_arbitro"], datos.get("campo"), datos.get("municipio"), datos.get("bloque_campo"), datos["categoria"])
+        if desp is not None:
+            notas.append(nota_desp)
+        else:
+            pendiente.append(f"desplazamiento ({nota_desp})")
+        if pago is not None:
+            ws.cell(row=fila_nueva, column=COL_PAGO_PARTIDO, value=pago)
+            datos["pago_partido"] = pago
+        if desp is not None:
+            ws.cell(row=fila_nueva, column=COL_DESPLAZ, value=desp)
+            datos["desplazamiento"] = desp
         ws.cell(row=fila_nueva, column=COL_TOTAL, value=f"=SUM({e}{fila_nueva}:{f}{fila_nueva})")
+        datos["nota_importes"] = "; ".join(notas)
+        datos["pendiente"] = pendiente
     else:
         ws.cell(row=fila_nueva, column=COL_PAGO_PARTIDO, value=datos["pago_partido"])
         ws.cell(row=fila_nueva, column=COL_DESPLAZ, value=datos["desplazamiento"])
         ws.cell(row=fila_nueva, column=COL_TOTAL, value=datos["total"])
     # Pagado se deja en blanco: aun no se ha cobrado en la fecha de designacion
+
+    # Las filas desplazadas conservan el texto de su formula: se re-apuntan a su propia fila
+    _reajustar_formulas_fila(ws, cab_mes + 1, fila_subtotal - 1)
 
     # --- Recalculamos el subtotal del mes con una formula (autoactualizable) ---
     col_letra = get_column_letter(COL_TOTAL)
@@ -704,24 +902,32 @@ def procesar(pdf_paths, excel_path: Path, in_place: bool):
     ws = wb[HOJA] if HOJA else wb.active
     cola_guardada = _extraer_cola_lejana(ws)
 
-    insertados = []
+    # Se leen todos los PDFs y se procesan por FECHA de partido (no por nombre de archivo): asi
+    # los meses se crean en orden cronologico y los partidos entran de mas antiguo a mas reciente.
+    leidos = []
     for pdf_path in pdf_paths:
         try:
-            datos = extraer_datos_pdf(pdf_path)
+            leidos.append((pdf_path, extraer_datos_pdf(pdf_path)))
+        except Exception as e:
+            logger.error(f"[ERROR] {pdf_path.name}: {e}")
+    leidos.sort(key=lambda par: par[1]["fecha"])
+
+    insertados = []
+    for pdf_path, datos in leidos:
+        try:
             fila = insertar_registro(ws, datos)
             insertados.append((pdf_path.name, fila, datos))
-            if datos.get("origen_pago"):
-                importe_txt = (f"pago {datos['pago_partido']:.2f} € copiado de la fila {datos['origen_pago']} "
-                               f"(misma categoría y rol); falta el desplazamiento")
-            elif datos["total"] is not None:
+            if datos["total"] is not None:
                 importe_txt = f"{datos['total']:.2f} €"
             else:
-                importe_txt = "importe pendiente (rellenar a mano)"
+                importe_txt = datos.get("nota_importes") or "importes sin calcular"
+                if datos.get("pendiente"):
+                    importe_txt += " | PENDIENTE: " + "; ".join(datos["pendiente"])
             logger.info(f"[OK] {pdf_path.name} -> fila {fila}: "
                         f"{datos['fecha'].strftime('%d/%m/%Y')} | {datos['partido']} | {importe_txt}")
-            if datos["total"] is None and not datos.get("origen_pago"):
-                aviso = (f"El PDF de {datos['partido']} ({datos['fecha'].strftime('%d/%m/%Y')}) no trae "
-                         f"importes: rellena a mano el pago en el Excel (fila {fila}).")
+            if datos["total"] is None and datos.get("pendiente"):
+                aviso = (f"{datos['partido']} ({datos['fecha'].strftime('%d/%m/%Y')}): rellena a mano en el "
+                         f"Excel (fila {fila}): " + "; ".join(datos["pendiente"]))
                 logger.warning(aviso)
                 avisar(aviso)
         except Duplicado:

@@ -4,10 +4,53 @@
     "Texto de la categoria tal como sale en el PDF": "Como la escribes en tu Excel"
   },
   "categorias_patrones": [
-    ["^texto inicial de una familia de categorias\\b", "Nombre en tu Excel"]
+    [
+      "^texto inicial de una familia de categorias\\b",
+      "Nombre en tu Excel"
+    ]
   ],
   "palabras_alias": {
     "PalabraEnPlural": "PalabraEnSingular"
   },
-  "categorias_pago_autocompletado": ["categoria cuyo pdf no trae importes"]
+  "categorias_pago_autocompletado": [
+    "categoria cuyo pdf no trae importes"
+  ],
+  "tarifas": {
+    "AA/BB": {
+      "Nombre de la categoria como la escribes en tu Excel": {
+        "arbitro": 0.0,
+        "asistentes": 0.0
+      }
+    }
+  },
+  "desplazamiento": {
+    "municipios_urbanos": [
+      "Municipio de la capital"
+    ],
+    "importe_urbano": 0.0,
+    "importes_municipio": {
+      "Municipio cercano": 0.0
+    },
+    "km_municipios": {
+      "Otro municipio": 0
+    },
+    "campos_importe": {
+      "Nombre de un campo concreto": 0.0
+    },
+    "asistente_local": 0.0,
+    "tramos_dieta": [
+      [
+        50,
+        0.0
+      ],
+      [
+        100,
+        0.0
+      ]
+    ],
+    "categorias_dieta_reducida": [
+      "Nombre de una categoria con dieta reducida"
+    ],
+    "porcentaje_dieta_reducida": 0.0
+  }
 }
